@@ -32,12 +32,17 @@ laissés au défaut du service.
 
 import math
 import os
+import time
 import urllib.parse
 
 MILLESIME = "LF2023"
 RACINE = "https://lfps.usgs.gov/arcgis/rest/services"
 EVH = "%s/Landfire_%s/%s_EVH_CONUS/ImageServer" % (RACINE, MILLESIME, MILLESIME)
 CH = "%s/Landfire_%s/%s_CH_CONUS/ImageServer" % (RACINE, MILLESIME, MILLESIME)
+# Second serveur de l'USGS pour les memes produits, sur leur grille native.
+WCS = "https://edcintl.cr.usgs.gov/geoserver/landfire_wcs/ows"
+EPSG_NATIF = 5070     # Albers CONUS
+TENTATIVES = 3        # par serveur, espacees comme les dalles
 
 RESOLUTION = 30.0     # maille native des deux produits
 SANS_DONNEE = -9999   # déclaré par les deux services
@@ -227,8 +232,97 @@ def _grille_alignee(bbox, resolution):
     return (xmin, ymin, xmax, ymax), largeur, hauteur
 
 
-def _telecharger(service, bbox, epsg, chemin, transport, journal):
-    """Un raster thématique, à sa maille native, au plus proche voisin."""
+def _geotiff(reponse, origine):
+    """Les octets d'un GeoTIFF, ou une erreur qui dit ce qui est venu à la place."""
+    if getattr(reponse, "status_code", 0) != 200:
+        raise ErreurVegetation("HTTP %s sur %s" % (
+            getattr(reponse, "status_code", "?"), origine))
+    octets = reponse.content
+    # Le Content-Type mentait cote 3DEP — image/tiff sur un corps JSON. Seule la
+    # signature tranche, ici comme la-bas.
+    if octets[:4] not in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+        debut = octets[:200].decode("utf-8", "replace")
+        raise ErreurVegetation(
+            "%s a renvoyé %d octets qui ne sont pas un GeoTIFF : %s"
+            % (origine, len(octets), debut))
+    return octets
+
+
+def _avec_tentatives(demande, origine, journal, attendre):
+    """`demande()` jusqu'à TENTATIVES fois, espacées comme les dalles."""
+    from ..import_dalles.telechargement import ATTENTES
+
+    for essai in range(1, TENTATIVES + 1):
+        try:
+            return demande()
+        except Exception as erreur:
+            if essai == TENTATIVES:
+                raise ErreurVegetation("%s : échec après %d tentative(s) : %s"
+                                       % (origine, TENTATIVES, erreur)) from erreur
+            attente = ATTENTES.get(essai, 5.0)
+            journal.info("%s : tentative %d/%d en échec (%s), nouvelle tentative "
+                         "dans %g s." % (origine, essai, TENTATIVES,
+                                         str(erreur)[:80], attente))
+            attendre(attente)
+
+
+def _par_wcs(nom, emprise, largeur, hauteur, epsg, chemin, transport):
+    """Le même produit par le GeoServer WCS, recalé sur la grille de l'ImageServer.
+
+    Le WCS sert la grille native (EPSG:5070) : on lui demande l'emprise de
+    travail reprojetée, deux mailles de marge comprises, puis on la recale sur
+    la grille alignée que l'ImageServer aurait rendue, au plus proche voisin.
+    """
+    import contextlib
+
+    from osgeo import gdal, osr
+
+    gdal.UseExceptions()
+    source, cible = osr.SpatialReference(), osr.SpatialReference()
+    source.ImportFromEPSG(int(epsg))
+    cible.ImportFromEPSG(EPSG_NATIF)
+    for systeme in (source, cible):
+        systeme.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    # Bords densifies : une projection courbe les cotes d'un rectangle.
+    xmin, ymin, xmax, ymax = osr.CoordinateTransformation(
+        source, cible).TransformBounds(*emprise, 21)
+    marge = 2 * RESOLUTION
+    params = [
+        ("service", "WCS"), ("version", "2.0.1"), ("request", "GetCoverage"),
+        ("coverageId", "landfire_wcs__%s" % nom), ("format", "image/tiff"),
+        ("subset", "X(%f,%f)" % (xmin - marge, xmax + marge)),
+        ("subset", "Y(%f,%f)" % (ymin - marge, ymax + marge)),
+    ]
+    octets = _geotiff(transport.obtenir(WCS, params=params), "GeoServer %s" % nom)
+    natif = chemin + ".natif.tif"
+    with open(natif, "wb") as flux:
+        flux.write(octets)
+    try:
+        # Plus proche voisin, comme l'ImageServer : une donnee thematique ne
+        # s'interpole pas.
+        sortie = gdal.Warp(str(chemin), natif, format="GTiff",
+                           dstSRS="EPSG:%d" % int(epsg), outputBounds=emprise,
+                           width=largeur, height=hauteur, resampleAlg="near")
+        if sortie is None:
+            raise ErreurVegetation("recalage du GeoServer %s impossible" % nom)
+        sortie = None
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(natif)
+    return chemin
+
+
+def _telecharger(service, bbox, epsg, chemin, transport, journal,
+                 attendre=time.sleep):
+    """Un raster thématique, à sa maille native, au plus proche voisin.
+
+    L'ImageServer d'abord, en trois tentatives espacées ; puis le GeoServer WCS
+    de l'USGS, qui sert les mêmes produits. Mesure du 2026-12-16 : mêmes pixels
+    que l'ImageServer (EVH et CH, carré de 3 km à Asheville), et 7 réponses sur
+    8 quand l'ImageServer coupait une connexion sur deux — une seule requête
+    suffisait alors à perdre toute la végétation.
+    """
+    nom = service.rsplit("/", 2)[-2]
     emprise, largeur, hauteur = _grille_alignee(bbox, RESOLUTION)
     params = {
         "bbox": "%f,%f,%f,%f" % emprise,
@@ -238,22 +332,31 @@ def _telecharger(service, bbox, epsg, chemin, transport, journal):
         # Impose : une donnee thematique ne s'interpole pas.
         "interpolation": "RSP_NearestNeighbor",
     }
-    reponse = transport.obtenir("%s/exportImage" % service, params=params)
-    if getattr(reponse, "status_code", 0) != 200:
-        raise ErreurVegetation("HTTP %s sur %s" % (
-            getattr(reponse, "status_code", "?"), service[:70]))
-    octets = reponse.content
-    # Le Content-Type mentait cote 3DEP — image/tiff sur un corps JSON. Seule la
-    # signature tranche, ici comme la-bas.
-    if octets[:4] not in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
-        debut = octets[:200].decode("utf-8", "replace")
-        raise ErreurVegetation(
-            "%s a renvoyé %d octets qui ne sont pas un GeoTIFF : %s"
-            % (service.rsplit("/", 2)[-2], len(octets), debut))
-    with open(chemin, "wb") as flux:
-        flux.write(octets)
-    journal.info("LANDFIRE %s : %d x %d cellules de %g m."
-                 % (service.rsplit("/", 2)[-2], largeur, hauteur, RESOLUTION))
+
+    def par_imageserver():
+        octets = _geotiff(transport.obtenir("%s/exportImage" % service,
+                                            params=params), nom)
+        with open(chemin, "wb") as flux:
+            flux.write(octets)
+
+    try:
+        _avec_tentatives(par_imageserver, "LANDFIRE %s (ImageServer)" % nom,
+                         journal, attendre)
+        repli = ""
+    except ErreurVegetation as erreur:
+        journal.info("%s — repli sur le GeoServer WCS de l'USGS, qui sert les "
+                     "mêmes données." % erreur)
+        try:
+            _avec_tentatives(
+                lambda: _par_wcs(nom, emprise, largeur, hauteur, epsg, chemin,
+                                 transport),
+                "LANDFIRE %s (GeoServer)" % nom, journal, attendre)
+        except ErreurVegetation as echec:
+            raise ErreurVegetation("LANDFIRE %s indisponible sur ses deux "
+                                   "serveurs : %s ; %s" % (nom, erreur, echec))
+        repli = ", servies par le GeoServer WCS (repli)"
+    journal.info("LANDFIRE %s : %d x %d cellules de %g m%s."
+                 % (nom, largeur, hauteur, RESOLUTION, repli))
     return chemin
 
 

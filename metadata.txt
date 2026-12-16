@@ -3,7 +3,7 @@ name=Zones d'influence visuelle (ZIV)
 qgisMinimumVersion=3.34
 qgisMaximumVersion=4.99
 supportsQt6=yes
-version=1.7.2
+version=1.7.4
 author=G. DELSIGNE
 email=gregoire.delsigne@outlook.fr
 
@@ -18,9 +18,9 @@ about=Visual Influence Zones computes viewsheds - zones of visual influence, als
     The two-country chain grew as a separate line from version 1.5.3 of this plugin, so that the France chain kept running untouched while the American side was built, and was folded back in at 1.6.0 under the original identities: people already using the plugin receive an update, and find their stored preferences where they left them. Every fix shipped in the single-country line up to 1.5.6 is carried here. All of its code - tile import (import_dalles/), visibility engine (moteur_visibilite/), Processing algorithms (algorithmes_ziv/) and orchestration - is original code; no third-party code is included.
     Released under the GNU General Public License v3 or later; see the LICENSE file shipped with the plugin. Elevation and landcover data for France (c) IGN, Licence Ouverte / Open Licence.
 
-repository=https://github.com/VDEGREG/ZIV
-tracker=https://github.com/VDEGREG/ZIV/issues
-homepage=https://github.com/VDEGREG/ZIV
+repository=https://github.com/gregoiredelsigne-cloud/ZIV
+tracker=https://github.com/gregoiredelsigne-cloud/ZIV/issues
+homepage=https://github.com/gregoiredelsigne-cloud/ZIV
 
 hasProcessingProvider=true
 tags=viewshed,visibility,visual impact,lidar,dem,dtm,dsm,elevation,terrain,ziv,ztv,zvi,france,ign,lidar hd,usa,3dep,landfire
@@ -31,7 +31,6 @@ icon=icon.png
 experimental=False
 deprecated=False
 
-changelog= 1.7.2 - Honest results, a faster visibility engine, and each layer shown once.
-    A run that cannot produce a viewshed now ends as a failure, with its reason, instead of reporting success; settings that cannot give a correct viewshed are refused before any download (point cloud, unmerged tiles, a type other than DSM in the United States, a radius beyond the memory of the computer).
-    Each viewshed comes with a provenance file (data sources and dates, settings, model assumptions, warnings); cells outside the analysis radius are now no-data instead of "not seen", and the legend says what each value means. Output layers no longer appear twice in the Layers panel when the selected layer sits in a group.
-    The visibility engine runs about 1.3 times faster with bit-identical results, and temporary outputs go to the Processing temporary folder, which QGIS empties on exit.
+changelog= 1.7.4 - A more reliable vegetation download in the United States, and a new home for the source code.
+    Each LANDFIRE request is now retried, and served by a second USGS server with the same data when the main one fails: a passing outage no longer leaves a US viewshed without its vegetation.
+    The source code and the issue tracker move to https://github.com/gregoiredelsigne-cloud/ZIV.
